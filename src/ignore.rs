@@ -38,7 +38,14 @@ impl Ignore {
 
     #[inline]
     pub fn skip_path(&self, path: &str) -> bool {
-        self.dirs.contains(path) || self.pattern.as_ref().is_some_and(|r| r.is_match(path))
+        #[cfg(unix)]
+        let exact = self.dirs.contains(path);
+        #[cfg(windows)]
+        let exact = self
+            .dirs
+            .iter()
+            .any(|d| std::path::Path::new(d) == std::path::Path::new(path));
+        exact || self.pattern.as_ref().is_some_and(|r| r.is_match(path))
     }
 
     #[cfg(test)]
@@ -48,13 +55,24 @@ impl Ignore {
 
     /// Return a copy with `dirs` pruned to paths strictly inside `root`.
     pub fn scoped_to(&self, root: &str) -> Self {
+        #[cfg(unix)]
         let root = root.trim_end_matches('/');
+        #[cfg(windows)]
+        let root = std::path::Path::new(root);
         let dirs = self
             .dirs
             .iter()
             .filter(|d| {
-                root.is_empty()
-                    || (d.starts_with(root) && d.as_bytes().get(root.len()) == Some(&b'/'))
+                #[cfg(unix)]
+                {
+                    root.is_empty()
+                        || (d.starts_with(root) && d.as_bytes().get(root.len()) == Some(&b'/'))
+                }
+                #[cfg(windows)]
+                {
+                    let d = std::path::Path::new(d);
+                    d != root && d.starts_with(root)
+                }
             })
             .cloned()
             .collect();
@@ -89,5 +107,16 @@ mod tests {
         assert!(!ig.skip("src", "/a/src"));
         assert!(!ig.scoped_to("/usr").dirs.contains("/proc"));
         assert!(ig.scoped_to("/").dirs.contains("/proc"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_path_separators_are_equivalent() {
+        let ig = Ignore::new(&[r"C:\root\skip\".into()], &[], false).unwrap();
+        let scoped = ig.scoped_to("C:/root");
+        assert!(scoped.skip_path("C:/root/skip"));
+        assert!(!scoped.skip_path("C:/root/skipped"));
+        assert!(ig.scoped_to(r"C:\").skip_path(r"C:\root\skip"));
+        assert!(ig.scoped_to(r"C:\rooted").dirs.is_empty());
     }
 }

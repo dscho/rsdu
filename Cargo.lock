@@ -1288,6 +1288,7 @@ dependencies = [
  "regex",
  "rustix",
  "serde_json",
+ "windows-sys",
 ]
 
 [[package]]

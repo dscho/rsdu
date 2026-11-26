@@ -228,6 +228,7 @@ impl App {
         if let Some(s) = status {
             v.push(l("Status", s.into()));
         }
+        #[cfg(unix)]
         if self.cfg.scan_opts.is_some()
             && let Ok(m) = std::fs::symlink_metadata(&p)
         {
@@ -236,6 +237,17 @@ impl App {
             v.push(l("Inode", m.ino().to_string()));
             v.push(l("Owner", format!("{}:{}", m.uid(), m.gid())));
             v.push(l("Mode", format!("{:04o}", m.mode() & 0o7777)));
+        }
+        #[cfg(windows)]
+        if self.cfg.scan_opts.is_some() {
+            match crate::windows::stat(&p, false) {
+                Ok(st) => {
+                    v.push(l("Links", st.nlink.to_string()));
+                    v.push(l("File ID", format!("{:032x}", st.ino)));
+                    v.push(l("Attributes", format!("0x{:08x}", st.attributes)));
+                }
+                Err(e) => v.push(l("Metadata", e.to_string())),
+            }
         }
         v
     }
@@ -403,9 +415,14 @@ impl App {
             Some((&i, up)) => {
                 // keep `--no-cross` anchored to the original root's device
                 if opts.no_cross {
-                    opts.root_dev = std::fs::symlink_metadata(&self.root.name)
-                        .ok()
-                        .map(|m| std::os::unix::fs::MetadataExt::dev(&m));
+                    match crate::scan::device(std::path::Path::new(&self.root.name)) {
+                        Ok(dev) => opts.root_dev = Some(dev),
+                        Err(e) => {
+                            self.status =
+                                Some((format!("Cannot determine the root filesystem: {e}"), true));
+                            return;
+                        }
+                    }
                 }
                 self.root.path_of(up, i)
             }
@@ -430,10 +447,27 @@ impl App {
         let item = &cur(&self.root, &self.path).children()[idx];
         let (name, size) = (item.name.to_string(), self.metric(item));
         let handle = std::thread::spawn(move || {
-            if std::fs::symlink_metadata(&p)?.file_type().is_dir() {
-                std::fs::remove_dir_all(&p)
-            } else {
-                std::fs::remove_file(&p)
+            #[cfg(unix)]
+            {
+                if std::fs::symlink_metadata(&p)?.file_type().is_dir() {
+                    std::fs::remove_dir_all(&p)
+                } else {
+                    std::fs::remove_file(&p)
+                }
+            }
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+                let st = crate::windows::stat(&p, false)?;
+                if st.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    if st.special {
+                        std::fs::remove_dir(&p)
+                    } else {
+                        std::fs::remove_dir_all(&p)
+                    }
+                } else {
+                    std::fs::remove_file(&p)
+                }
             }
         });
         self.deleting = Some(Deleting {
@@ -726,10 +760,10 @@ mod tests {
     fn info_window_shows_file_and_dir() {
         let mut root = Item::new_dir("/r", ' ');
         root.children_mut()
-            .push(Item::new_file("f.txt", 'H', 100, 4096, 0, 7));
+            .push(Item::new_file("f.txt", 'H', 100, 4096, 0, Some(7)));
         let mut sub = Item::new_dir("sub", ' ');
         sub.children_mut()
-            .push(Item::new_file("x", ' ', 1, 4096, 0, 0));
+            .push(Item::new_file("x", ' ', 1, 4096, 0, None));
         root.children_mut().push(sub);
         root.update_stats();
         let mut app = App::new(Cfg {
@@ -753,10 +787,66 @@ mod tests {
             app.key(KeyCode::Char('i'));
             let out = screen(&mut app);
             assert!(out.contains(want), "{out}");
-            assert!(out.contains(&format!("/r/{name}")), "{out}");
+            let path = std::path::Path::new("/r").join(name);
+            assert!(out.contains(path.to_string_lossy().as_ref()), "{out}");
             assert!(out.contains("1970-01-01"), "{out}");
             app.key(KeyCode::Char('x'));
             assert!(app.info.is_none());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deleting_a_junction_preserves_its_target() {
+        use std::fs;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("rsdu-junction-{}-{stamp}", std::process::id()));
+        fs::create_dir(&d).unwrap();
+        fs::create_dir(d.join("target")).unwrap();
+        fs::write(d.join("target/file"), b"keep me").unwrap();
+        let result = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J", "junction", "target"])
+            .current_dir(&d)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let opts = crate::scan::Opts::default();
+        let root = crate::scan::scan(&d, &opts, &Progress::default());
+        assert_eq!(root.items(), 4);
+        let mut app = App::new(Cfg {
+            fmt: Fmt::default(),
+            apparent: false,
+            show_count: false,
+            show_mtime: false,
+            no_color: true,
+            no_unicode: true,
+            no_delete: false,
+            scan_opts: Some(opts),
+        });
+        app.set_root(root);
+        let idx = app
+            .root
+            .children()
+            .iter()
+            .position(|c| c.name == "junction")
+            .unwrap();
+        assert_eq!(app.root.children()[idx].flag(), '@');
+        app.sel.select(Some(idx));
+        app.start_delete();
+        app.deleting.take().unwrap().handle.join().unwrap().unwrap();
+        assert_eq!(
+            fs::symlink_metadata(d.join("junction")).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(fs::read(d.join("target/file")).unwrap(), b"keep me");
+        fs::remove_dir_all(&d).unwrap();
     }
 }

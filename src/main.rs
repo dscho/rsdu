@@ -6,6 +6,8 @@ mod scan;
 mod stdout;
 mod tree;
 mod tui;
+#[cfg(windows)]
+mod windows;
 
 use clap::Parser;
 use fmt::Fmt;
@@ -194,7 +196,7 @@ fn main() {
         if let Ok(m) = abs.metadata()
             && m.is_file()
         {
-            let it = scan::file_item(abs.file_name().unwrap().to_string_lossy().into(), &m);
+            let it = scan::file_item(&abs, &m).unwrap_or_else(|e| die(e));
             let s = if a.show_apparent_size {
                 it.size
             } else {

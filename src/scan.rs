@@ -2,23 +2,34 @@
 #![allow(clippy::unnecessary_cast)]
 
 use crate::ignore::Ignore;
-use crate::tree::{EMPTY_DIR_SIZE, Item, LinkMap, SmallStr, fold_dev, merge_links};
+use crate::tree::{EMPTY_DIR_SIZE, Inode, Item, LinkMap, SmallStr, fold_dev, merge_links};
+#[cfg(unix)]
 use rayon::prelude::*;
+#[cfg(unix)]
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 use rustix::fs::Dir;
 #[cfg(target_os = "linux")]
 use rustix::fs::RawDir;
+#[cfg(unix)]
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, Stat, fstat, openat, statat};
+#[cfg(unix)]
 use std::ffi::{CStr, OsStr};
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::mem::MaybeUninit;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::scan_dir;
 
 #[derive(Default)]
 pub struct Progress {
@@ -54,10 +65,10 @@ pub fn make_file(
     name: impl Into<SmallStr>,
     special: bool,
     size: i64,
-    blocks: i64,
+    usage: i64,
     mtime: i64,
     nlink: u64,
-    ino: u64,
+    ino: Inode,
 ) -> Item {
     let flag = if special {
         '@'
@@ -66,30 +77,52 @@ pub fn make_file(
     } else {
         ' '
     };
-    Item::new_file(
-        name,
-        flag,
-        size,
-        blocks * 512,
-        mtime,
-        if nlink > 1 { ino } else { 0 },
-    )
+    Item::new_file(name, flag, size, usage, mtime, (nlink > 1).then_some(ino))
 }
 
 /// File item from std metadata (lstat).
-pub fn file_item(name: String, md: &fs::Metadata) -> Item {
-    let ft = md.file_type();
-    make_file(
-        SmallStr::from(name),
-        ft.is_symlink() || ft.is_socket(),
-        md.size() as i64,
-        md.blocks() as i64,
-        md.mtime(),
-        md.nlink(),
-        md.ino(),
-    )
+pub fn file_item(path: &Path, md: &fs::Metadata) -> std::io::Result<Item> {
+    let name = SmallStr::from(path.file_name().unwrap_or(path.as_os_str()));
+    #[cfg(unix)]
+    {
+        let ft = md.file_type();
+        Ok(make_file(
+            name,
+            ft.is_symlink() || ft.is_socket(),
+            md.size() as i64,
+            md.blocks() as i64 * 512,
+            md.mtime(),
+            md.nlink(),
+            md.ino(),
+        ))
+    }
+    #[cfg(windows)]
+    {
+        let st = crate::windows::stat(path, true)?;
+        Ok(make_file(
+            name,
+            md.file_type().is_symlink(),
+            st.size,
+            st.usage,
+            st.mtime,
+            st.nlink,
+            st.ino,
+        ))
+    }
 }
 
+pub fn device(path: &Path) -> std::io::Result<u64> {
+    #[cfg(unix)]
+    {
+        fs::symlink_metadata(path).map(|m| m.dev())
+    }
+    #[cfg(windows)]
+    {
+        crate::windows::stat(path, true).map(|st| st.dev)
+    }
+}
+
+#[cfg(unix)]
 #[inline]
 fn file_item_st(name: SmallStr, st: &Stat) -> Item {
     let ft = FileType::from_raw_mode(st.st_mode as _);
@@ -97,7 +130,7 @@ fn file_item_st(name: SmallStr, st: &Stat) -> Item {
         name,
         matches!(ft, FileType::Symlink | FileType::Socket),
         st.st_size as i64,
-        st.st_blocks as i64,
+        st.st_blocks as i64 * 512,
         st.st_mtime as i64,
         st.st_nlink as u64,
         st.st_ino as u64,
@@ -105,6 +138,7 @@ fn file_item_st(name: SmallStr, st: &Stat) -> Item {
 }
 
 /// Raise soft file descriptor limit so deep parallel parent-FD traversal never hits EMFILE.
+#[cfg(unix)]
 fn raise_fd_limit() {
     use rustix::process::{Resource, getrlimit, setrlimit};
     let mut rlim = getrlimit(Resource::Nofile);
@@ -121,6 +155,7 @@ fn raise_fd_limit() {
 
 /// Scan `path` (should be absolute); the root item is named by its full path.
 pub fn scan(path: &Path, opts: &Opts, prog: &Progress) -> Item {
+    #[cfg(unix)]
     raise_fd_limit();
     let root_str = path.to_string_lossy();
     let scoped_opts = Opts {
@@ -134,7 +169,7 @@ pub fn scan(path: &Path, opts: &Opts, prog: &Progress) -> Item {
     match scan_dir(
         None,
         Some(path),
-        SmallStr::from_utf8_lossy(path.as_os_str().as_bytes()),
+        SmallStr::from(path.as_os_str()),
         0,
         keep_depth,
         need_path,
@@ -149,14 +184,14 @@ pub fn scan(path: &Path, opts: &Opts, prog: &Progress) -> Item {
 }
 
 enum ScanOut {
-    Node(Item, LinkMap<(u32, u64)>),
+    Node(Item, LinkMap<(u32, Inode)>),
     Stats {
         size: i64,
         usage: i64,
         items: i64,
         mtime: i64,
         flag: char,
-        links: LinkMap<(u32, u64)>,
+        links: LinkMap<(u32, Inode)>,
     },
 }
 
@@ -175,11 +210,43 @@ struct DirAcc {
     entry_count: u64,
     had_entries: bool,
     flag: char,
-    links: LinkMap<(u32, u64)>,
+    links: LinkMap<(u32, Inode)>,
     /// Folded device of the directory being scanned: its files are on the same device.
     dev: u32,
 }
 
+impl DirAcc {
+    fn new(dev: Option<u64>, mtime: i64, own_usage: i64) -> Self {
+        Self {
+            total_size: 0,
+            total_usage: own_usage,
+            total_items: 1,
+            max_mtime: mtime,
+            scanned_bytes: 0,
+            entry_count: 0,
+            had_entries: false,
+            flag: ' ',
+            links: LinkMap::default(),
+            dev: dev.map_or(0, fold_dev),
+        }
+    }
+
+    fn add_file(&mut self, size: i64, usage: i64, mtime: i64, nlink: u64, ino: Inode) {
+        self.had_entries = true;
+        self.entry_count += 1;
+        self.total_size += size;
+        self.total_usage += usage;
+        if nlink > 1 && self.links.insert((self.dev, ino), (size, usage)).is_some() {
+            self.total_size -= size;
+            self.total_usage -= usage;
+        }
+        self.total_items += 1;
+        self.max_mtime = self.max_mtime.max(mtime);
+        self.scanned_bytes += usage as u64;
+    }
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn process_entry(
@@ -224,7 +291,7 @@ fn process_entry(
             None
         };
         let fname = SmallStr::from_utf8_lossy(bytes);
-        let pre_stat = st.map(|s| (s.st_dev as u64, s.st_mtime as i64, s.st_blocks as i64));
+        let pre_stat = st.map(|s| (s.st_dev as u64, s.st_mtime as i64, s.st_blocks as i64 * 512));
         subdirs.push(SubdirEntry {
             name: fname,
             path: p,
@@ -250,29 +317,11 @@ fn process_entry(
             }
         },
     };
-    acc.had_entries = true;
-    acc.entry_count += 1;
     let fsize = st.st_size as i64;
     let fusage = st.st_blocks as i64 * 512;
     let fmtime = st.st_mtime as i64;
     let nlink = st.st_nlink as u64;
-    acc.total_size += fsize;
-    acc.total_usage += fusage;
-    // a second name for an inode already seen in this directory adds nothing
-    if nlink > 1
-        && acc
-            .links
-            .insert((acc.dev, st.st_ino as u64), (fsize, fusage))
-            .is_some()
-    {
-        acc.total_size -= fsize;
-        acc.total_usage -= fusage;
-    }
-    acc.total_items += 1;
-    if fmtime > acc.max_mtime {
-        acc.max_mtime = fmtime;
-    }
-    acc.scanned_bytes += fusage as u64;
+    acc.add_file(fsize, fusage, fmtime, nlink, st.st_ino as u64);
     if keep_children {
         let fname = SmallStr::from_utf8_lossy(bytes);
         children.push(file_item_st(fname, &st));
@@ -316,7 +365,7 @@ fn read_entries(
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn read_entries(
@@ -358,6 +407,7 @@ fn read_entries(
 }
 
 /// `root_dev` is None for the scan root, which defines the device for `--no-cross`.
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn scan_dir(
     parent_fd: Option<BorrowedFd<'_>>,
@@ -379,25 +429,25 @@ fn scan_dir(
     };
 
     // dir's own stat: reuse pre_stat if already queried, else from fd, else via parent_fd/path
-    let (dev, mtime, blocks) = match pre_stat {
+    let (dev, mtime, own_usage) = match pre_stat {
         Some((d, m, b)) => (Some(d), m, b),
         None => match fd.as_ref().and_then(|fd| fstat(fd).ok()) {
             Some(st) => (
                 Some(st.st_dev as u64),
                 st.st_mtime as i64,
-                st.st_blocks as i64,
+                st.st_blocks as i64 * 512,
             ),
             None => match parent_fd {
                 Some(pfd) => match statat(pfd, open_name, AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(st) => (
                         Some(st.st_dev as u64),
                         st.st_mtime as i64,
-                        st.st_blocks as i64,
+                        st.st_blocks as i64 * 512,
                     ),
                     Err(_) => (None, 0, 0),
                 },
                 None => match path.and_then(|p| fs::symlink_metadata(p).ok()) {
-                    Some(m) => (Some(m.dev()), m.mtime(), m.blocks() as i64),
+                    Some(m) => (Some(m.dev()), m.mtime(), m.blocks() as i64 * 512),
                     None => (None, 0, 0),
                 },
             },
@@ -407,46 +457,16 @@ fn scan_dir(
     if opts.no_cross && root_dev.is_some() && dev.is_some_and(|d| Some(d) != root_dev) {
         return None;
     }
-    let own_usage = blocks * 512;
     let keep_node = depth <= keep_depth;
 
     let Some(fd) = fd else {
-        if keep_node {
-            let mut dir = Item::new_dir(name, '!');
-            dir.mtime = mtime;
-            dir.size = EMPTY_DIR_SIZE;
-            dir.usage = own_usage;
-            if let Some(ext) = dir.dir_ext_mut() {
-                ext.own_usage = own_usage;
-                ext.dev = dev.map_or(0, fold_dev);
-            }
-            return Some(ScanOut::Node(dir, LinkMap::default()));
-        }
-        return Some(ScanOut::Stats {
-            size: EMPTY_DIR_SIZE,
-            usage: own_usage,
-            items: 1,
-            mtime,
-            flag: '!',
-            links: LinkMap::default(),
-        });
+        return Some(unreadable_dir(name, keep_node, dev, mtime, own_usage));
     };
 
     let keep_children = depth < keep_depth;
     let mut children = Vec::new();
     let mut subdirs = Vec::new();
-    let mut acc = DirAcc {
-        total_size: 0,
-        total_usage: own_usage,
-        total_items: 1,
-        max_mtime: mtime,
-        scanned_bytes: 0,
-        entry_count: 0,
-        had_entries: false,
-        flag: ' ',
-        links: LinkMap::default(),
-        dev: dev.map_or(0, fold_dev),
-    };
+    let mut acc = DirAcc::new(dev, mtime, own_usage);
 
     read_entries(
         &fd,
@@ -459,19 +479,8 @@ fn scan_dir(
         &mut acc,
     );
 
-    if prog.active && acc.entry_count > 0 {
-        prog.bytes.fetch_add(acc.scanned_bytes, Relaxed);
-        let prev = prog.items.fetch_add(acc.entry_count, Relaxed);
-        if (prev ^ (prev + acc.entry_count)) >= 512
-            && let Some(p) = path
-            && let Ok(mut cur) = prog.current.try_lock()
-        {
-            cur.clear();
-            cur.push_str(&p.to_string_lossy());
-        }
-    }
+    update_progress(&acc, path, prog);
 
-    let mut has_err_child = false;
     let pfd = fd.as_fd();
     let scan_sub = |s: SubdirEntry| {
         scan_dir(
@@ -492,6 +501,71 @@ fn scan_dir(
         1 => scan_sub(subdirs.pop().unwrap()).into_iter().collect(),
         _ => subdirs.into_par_iter().filter_map(scan_sub).collect(),
     };
+    drop(fd);
+    Some(finish_dir(
+        name,
+        own_usage,
+        keep_node,
+        keep_children,
+        children,
+        acc,
+        subs,
+    ))
+}
+
+fn unreadable_dir(
+    name: SmallStr,
+    keep_node: bool,
+    dev: Option<u64>,
+    mtime: i64,
+    own_usage: i64,
+) -> ScanOut {
+    if keep_node {
+        let mut dir = Item::new_dir(name, '!');
+        dir.mtime = mtime;
+        dir.size = EMPTY_DIR_SIZE;
+        dir.usage = own_usage;
+        if let Some(ext) = dir.dir_ext_mut() {
+            ext.own_usage = own_usage;
+            ext.dev = dev.map_or(0, fold_dev);
+        }
+        ScanOut::Node(dir, LinkMap::default())
+    } else {
+        ScanOut::Stats {
+            size: EMPTY_DIR_SIZE,
+            usage: own_usage,
+            items: 1,
+            mtime,
+            flag: '!',
+            links: LinkMap::default(),
+        }
+    }
+}
+
+fn update_progress(acc: &DirAcc, path: Option<&Path>, prog: &Progress) {
+    if prog.active && acc.entry_count > 0 {
+        prog.bytes.fetch_add(acc.scanned_bytes, Relaxed);
+        let prev = prog.items.fetch_add(acc.entry_count, Relaxed);
+        if (prev ^ (prev + acc.entry_count)) >= 512
+            && let Some(p) = path
+            && let Ok(mut cur) = prog.current.try_lock()
+        {
+            cur.clear();
+            cur.push_str(&p.to_string_lossy());
+        }
+    }
+}
+
+fn finish_dir(
+    name: SmallStr,
+    own_usage: i64,
+    keep_node: bool,
+    keep_children: bool,
+    mut children: Vec<Item>,
+    mut acc: DirAcc,
+    subs: Vec<ScanOut>,
+) -> ScanOut {
+    let mut has_err_child = false;
     if keep_children {
         children.reserve(subs.len());
     }
@@ -545,7 +619,6 @@ fn scan_dir(
             }
         }
     }
-    drop(fd);
 
     if !acc.had_entries {
         acc.total_size += EMPTY_DIR_SIZE;
@@ -563,20 +636,20 @@ fn scan_dir(
         dir.mtime = acc.max_mtime;
         if let Some(ext) = dir.dir_ext_mut() {
             ext.own_usage = own_usage;
-            ext.dev = dev.map_or(0, fold_dev);
+            ext.dev = acc.dev;
             ext.items = acc.total_items;
             ext.children = children;
         }
-        Some(ScanOut::Node(dir, acc.links))
+        ScanOut::Node(dir, acc.links)
     } else {
-        Some(ScanOut::Stats {
+        ScanOut::Stats {
             size: acc.total_size,
             usage: acc.total_usage,
             items: acc.total_items,
             mtime: acc.max_mtime,
             flag: acc.flag,
             links: acc.links,
-        })
+        }
     }
 }
 
@@ -585,6 +658,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
     fn scan_tree() {
         let d = std::env::temp_dir().join(format!("rsdu-scan-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -635,6 +709,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn unreadable_dir_is_flagged() {
         use std::os::unix::fs::PermissionsExt;
         let d = std::env::temp_dir().join(format!("rsdu-perm-{}", std::process::id()));

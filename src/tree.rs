@@ -5,11 +5,17 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::ops::Deref;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// Apparent size gdu gives an empty directory.
 pub const EMPTY_DIR_SIZE: i64 = 512;
+
+#[cfg(unix)]
+pub type Inode = u64;
+#[cfg(windows)]
+pub type Inode = u128;
 
 /// Fold a 64-bit `st_dev` into the 32 bits stored per item (hardlink identity is `(dev, ino)`).
 #[inline]
@@ -23,14 +29,14 @@ pub enum SmallStr {
     Inline(u8, [u8; 22]),
     Heap(Box<str>),
     /// Name that is not valid UTF-8: `display` is the lossy form shown on screen,
-    /// `bytes` the real name used to open or delete the file.
+    /// `name` the real name used to open or delete the file.
     Raw(Box<RawName>),
 }
 
 #[derive(Clone)]
 pub struct RawName {
     display: Box<str>,
-    bytes: Box<[u8]>,
+    name: Box<OsStr>,
 }
 
 impl SmallStr {
@@ -50,7 +56,7 @@ impl SmallStr {
     #[inline]
     pub fn as_os_str(&self) -> &OsStr {
         match self {
-            Self::Raw(r) => OsStr::from_bytes(&r.bytes),
+            Self::Raw(r) => &r.name,
             _ => OsStr::new(self.as_str()),
         }
     }
@@ -59,10 +65,16 @@ impl SmallStr {
     pub fn from_utf8_lossy(bytes: &[u8]) -> Self {
         match std::str::from_utf8(bytes) {
             Ok(s) => Self::from(s),
-            Err(_) => Self::Raw(Box::new(RawName {
-                display: String::from_utf8_lossy(bytes).into(),
-                bytes: bytes.into(),
-            })),
+            Err(_) => {
+                #[cfg(unix)]
+                {
+                    Self::from(OsStr::from_bytes(bytes))
+                }
+                #[cfg(windows)]
+                {
+                    Self::from(String::from_utf8_lossy(bytes))
+                }
+            }
         }
     }
 }
@@ -120,6 +132,18 @@ impl From<&str> for SmallStr {
             Self::Inline(b.len() as u8, buf)
         } else {
             Self::Heap(s.into())
+        }
+    }
+}
+
+impl From<&OsStr> for SmallStr {
+    fn from(name: &OsStr) -> Self {
+        match name.to_str() {
+            Some(s) => Self::from(s),
+            None => Self::Raw(Box::new(RawName {
+                display: name.to_string_lossy().into_owned().into(),
+                name: name.into(),
+            })),
         }
     }
 }
@@ -309,14 +333,32 @@ impl Default for DirExt {
 /// `flag`: ' ' normal, '!' read error, '.' partial, '@' non-regular, 'H' hardlink, 'e' empty dir
 #[derive(Debug, Clone)]
 pub enum Kind {
-    File { ino: u64, flag: char },
-    Dir { ext: Box<DirExt>, flag: char },
+    #[cfg(unix)]
+    File {
+        ino: u64,
+        flag: char,
+    },
+    #[cfg(windows)]
+    File {
+        ino: Option<Box<Inode>>,
+        flag: char,
+    },
+    Dir {
+        ext: Box<DirExt>,
+        flag: char,
+    },
 }
 
 impl Default for Kind {
     #[inline]
     fn default() -> Self {
-        Self::File { ino: 0, flag: ' ' }
+        Self::File {
+            #[cfg(unix)]
+            ino: 0,
+            #[cfg(windows)]
+            ino: None,
+            flag: ' ',
+        }
     }
 }
 
@@ -376,14 +418,20 @@ impl Item {
         size: i64,
         usage: i64,
         mtime: i64,
-        ino: u64,
+        ino: Option<Inode>,
     ) -> Self {
         Self {
             name: name.into(),
             size,
             usage,
             mtime,
-            kind: Kind::File { ino, flag },
+            kind: Kind::File {
+                #[cfg(unix)]
+                ino: ino.unwrap_or(0),
+                #[cfg(windows)]
+                ino: ino.map(Box::new),
+                flag,
+            },
         }
     }
 
@@ -400,10 +448,13 @@ impl Item {
     }
 
     #[inline]
-    pub fn ino(&self) -> u64 {
+    pub fn ino(&self) -> Option<Inode> {
         match &self.kind {
-            Kind::File { ino, .. } => *ino,
-            Kind::Dir { .. } => 0,
+            #[cfg(unix)]
+            Kind::File { ino, .. } => (*ino != 0).then_some(*ino),
+            #[cfg(windows)]
+            Kind::File { ino, .. } => ino.as_deref().copied(),
+            Kind::Dir { .. } => None,
         }
     }
 
@@ -458,7 +509,7 @@ impl Item {
 
     /// Recompute dir totals bottom-up. Every directory counts a hardlinked file (`(dir dev, ino)`)
     /// once within its own subtree; returns the links found below so the parent can do the same.
-    pub fn update_stats(&mut self) -> LinkMap<(u32, u64)> {
+    pub fn update_stats(&mut self) -> LinkMap<(u32, Inode)> {
         let Kind::Dir { ext, flag } = &mut self.kind else {
             return LinkMap::default();
         };
@@ -474,8 +525,9 @@ impl Item {
             size += c.size;
             usage += c.usage;
             merge_links(&mut size, &mut usage, &mut links, child_links);
-            let ino = c.ino();
-            if ino != 0 && links.insert((dev, ino), (c.size, c.usage)).is_some() {
+            if let Some(ino) = c.ino()
+                && links.insert((dev, ino), (c.size, c.usage)).is_some()
+            {
                 size -= c.size;
                 usage -= c.usage;
             }
@@ -551,8 +603,15 @@ impl Item {
 mod tests {
     use super::*;
 
-    fn file(name: &str, ino: u64) -> Item {
-        Item::new_file(name, if ino != 0 { 'H' } else { ' ' }, 100, 4096, 1, ino)
+    fn file(name: &str, ino: Inode) -> Item {
+        Item::new_file(
+            name,
+            if ino != 0 { 'H' } else { ' ' },
+            100,
+            4096,
+            1,
+            (ino != 0).then_some(ino),
+        )
     }
 
     fn dir(name: &str, dev: u32, kids: Vec<Item>) -> Item {
@@ -581,11 +640,37 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn raw_name_keeps_bytes() {
         let n = SmallStr::from_utf8_lossy(b"bad\xffname");
         assert_eq!(n.as_os_str().as_bytes(), b"bad\xffname");
         assert_eq!(n.as_str(), "bad\u{fffd}name");
         assert_eq!(SmallStr::from_utf8_lossy(b"ok").as_os_str(), "ok");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn raw_name_keeps_utf16() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        let wide = [b'a' as u16, 0xd800, b'b' as u16];
+        let name = OsString::from_wide(&wide);
+        let n = SmallStr::from(name.as_os_str());
+        assert_eq!(n.as_os_str().encode_wide().collect::<Vec<_>>(), wide);
+        assert_eq!(n.as_str(), "a\u{fffd}b");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_file_ids_do_not_collide() {
+        let a = 1u128 << 96;
+        let b = 2u128 << 96;
+        let mut root = dir("r", 1, vec![file("a", a), file("b", b), file("link", a)]);
+        root.update_stats();
+        assert_eq!((root.size, root.usage), (200, 8192));
+        root.delete_child(&[], 0);
+        assert_eq!((root.size, root.usage), (200, 8192));
     }
 
     #[test]

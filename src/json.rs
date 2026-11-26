@@ -1,4 +1,4 @@
-use crate::tree::{EMPTY_DIR_SIZE, Item, SmallStr, fold_dev};
+use crate::tree::{EMPTY_DIR_SIZE, Inode, Item, SmallStr, fold_dev};
 use std::io::{self, Write};
 
 /// `--output-attrs` selection; empty means everything.
@@ -72,6 +72,27 @@ fn write_kv_i64(w: &mut impl Write, key: &[u8], val: i64) -> io::Result<()> {
     write_i64(w, val)
 }
 
+#[derive(Default)]
+struct InodeIds {
+    #[cfg(windows)]
+    ids: std::collections::HashMap<Inode, u64>,
+}
+
+impl InodeIds {
+    #[inline]
+    fn export(&mut self, ino: Inode) -> u64 {
+        #[cfg(unix)]
+        {
+            ino
+        }
+        #[cfg(windows)]
+        {
+            let next = self.ids.len() as u64 + 1;
+            *self.ids.entry(ino).or_insert(next)
+        }
+    }
+}
+
 pub fn export(root: &Item, attrs: &Attrs, out: &mut impl Write) -> io::Result<()> {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -82,13 +103,19 @@ pub fn export(root: &Item, attrs: &Attrs, out: &mut impl Write) -> io::Result<()
         env!("CARGO_PKG_VERSION")
     )?;
     let flags = attrs.flags();
-    write_dir(root, 0, flags, out)?;
+    write_dir(root, 0, flags, &mut InodeIds::default(), out)?;
     out.write_all(b"]\n")
 }
 
 /// Directory entries follow ncdu's format: `dsize` is the directory's own usage (readers add up
 /// the children), and `dev` appears on the root and wherever it differs from the parent.
-fn write_dir(d: &Item, parent_dev: u32, a: AttrFlags, w: &mut impl Write) -> io::Result<()> {
+fn write_dir(
+    d: &Item,
+    parent_dev: u32,
+    a: AttrFlags,
+    inodes: &mut InodeIds,
+    w: &mut impl Write,
+) -> io::Result<()> {
     w.write_all(b"[{\"name\":")?;
     write_json_str(w, &d.name)?;
     let own = d.dir_ext().map_or(0, |e| e.own_usage);
@@ -118,15 +145,15 @@ fn write_dir(d: &Item, parent_dev: u32, a: AttrFlags, w: &mut impl Write) -> io:
             w.write_all(b",\n")?;
         }
         if c.is_dir() {
-            write_dir(c, eff_dev, a, w)?;
+            write_dir(c, eff_dev, a, inodes, w)?;
         } else {
-            write_file(c, a, w)?;
+            write_file(c, a, inodes, w)?;
         }
     }
     w.write_all(b"]")
 }
 
-fn write_file(f: &Item, a: AttrFlags, w: &mut impl Write) -> io::Result<()> {
+fn write_file(f: &Item, a: AttrFlags, inodes: &mut InodeIds, w: &mut impl Write) -> io::Result<()> {
     w.write_all(b"{\"name\":")?;
     write_json_str(w, &f.name)?;
     if a.asize && f.size > 0 {
@@ -144,7 +171,7 @@ fn write_file(f: &Item, a: AttrFlags, w: &mut impl Write) -> io::Result<()> {
     }
     if a.ino && flag == 'H' {
         w.write_all(b",\"ino\":")?;
-        write_u64(w, f.ino())?;
+        write_u64(w, f.ino().map_or(0, |ino| inodes.export(ino)))?;
         w.write_all(b",\"hlnkc\":true")?;
     }
     w.write_all(b"}")
@@ -165,7 +192,15 @@ struct Parser<'a> {
 
 /// A name that could point outside the scanned directory when joined onto a path.
 fn bad_name(n: &str) -> bool {
-    n.is_empty() || n == "." || n == ".." || n.contains(['/', '\0'])
+    n.is_empty()
+        || n == "."
+        || n == ".."
+        || n.contains('\0')
+        || n.contains(std::path::is_separator)
+        || !matches!(
+            std::path::Path::new(n).components().next(),
+            Some(std::path::Component::Normal(_))
+        )
 }
 
 impl<'a> Parser<'a> {
@@ -469,13 +504,15 @@ impl<'a> Parser<'a> {
             } else {
                 ' '
             };
+            #[cfg(windows)]
+            let ino = u128::from(ino);
             let f = Item::new_file(
                 name,
                 flag,
                 asize.unwrap_or(0),
                 dsize.unwrap_or(0),
                 mtime,
-                if hlnkc { ino } else { 0 },
+                (hlnkc && ino != 0).then_some(ino),
             );
             Ok((f, asize, dsize, items))
         }
@@ -588,8 +625,8 @@ mod tests {
     use super::*;
 
     fn tree() -> Item {
-        let mk = |n: &str, sz| Item::new_file(n, ' ', sz, sz, 5, 0);
-        let hl = |n: &str| Item::new_file(n, 'H', 40, 4096, 5, 77);
+        let mk = |n: &str, sz| Item::new_file(n, ' ', sz, sz, 5, None);
+        let hl = |n: &str| Item::new_file(n, 'H', 40, 4096, 5, Some(77));
         let mut root = Item::new_dir("/r", ' ');
         root.dir_ext_mut().unwrap().own_usage = 4096;
         let mut sub = Item::new_dir("s", ' ');
@@ -624,6 +661,49 @@ mod tests {
     }
 
     #[test]
+    fn hardlinks_without_ids_remain_independent_after_roundtrip() {
+        let text = r#"[1,2,{"progname":"ncdu"},[{"name":"r"},
+            {"name":"a","asize":40,"dsize":4096,"hlnkc":true},
+            {"name":"b","asize":40,"dsize":4096,"hlnkc":true,"ino":0}]]"#;
+        let root = import(text).unwrap();
+        assert_eq!((root.size, root.usage), (80, 8192));
+        let mut buf = Vec::new();
+        export(&root, &Attrs::default(), &mut buf).unwrap();
+        assert_eq!(
+            totals(&import(std::str::from_utf8(&buf).unwrap()).unwrap()),
+            totals(&root)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_file_ids_export_as_distinct_compatible_inodes() {
+        let mut root = Item::new_dir("r", ' ');
+        for (name, ino) in [
+            ("a", 1u128 << 96),
+            ("b", 2u128 << 96),
+            ("link", 1u128 << 96),
+        ] {
+            root.children_mut()
+                .push(Item::new_file(name, 'H', 40, 4096, 0, Some(ino)));
+        }
+        root.update_stats();
+        let mut buf = Vec::new();
+        export(&root, &Attrs::default(), &mut buf).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        let kids = value[3].as_array().unwrap();
+        let a = kids[1]["ino"].as_u64().unwrap();
+        let b = kids[2]["ino"].as_u64().unwrap();
+        let link = kids[3]["ino"].as_u64().unwrap();
+        assert_eq!(a, link);
+        assert_ne!(a, b);
+        assert_eq!(
+            totals(&import(std::str::from_utf8(&buf).unwrap()).unwrap()),
+            totals(&root)
+        );
+    }
+
+    #[test]
     fn imports_ncdu_own_sizes() {
         let j = r#"[1,2,{"progname":"ncdu","progver":"2.9.1","timestamp":1},
 [{"name":"/r","dsize":4096},
@@ -650,7 +730,11 @@ mod tests {
 
     #[test]
     fn rejects_names_that_escape_the_root() {
-        for bad in ["../x", "/etc/passwd", "a/b", "..", "."] {
+        let mut names = vec!["../x", "/etc/passwd", "a/b", "..", "."];
+        if cfg!(windows) {
+            names.extend([r"..\x", r"C:\outside", "C:outside", r"a\b"]);
+        }
+        for bad in names {
             let j = format!(
                 r#"[1,2,{{"progname":"ncdu"}},[{{"name":"/r"}},{{"name":{bad:?},"asize":1}}]]"#
             );

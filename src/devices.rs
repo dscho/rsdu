@@ -9,12 +9,8 @@ pub struct Device {
 }
 
 /// Mounted block/zfs/nfs filesystems from /proc/self/mountinfo (snap mounts skipped).
+#[cfg(target_os = "linux")]
 pub fn list() -> std::io::Result<Vec<Device>> {
-    if !cfg!(target_os = "linux") {
-        return Err(std::io::Error::other(
-            "device listing is only supported on Linux",
-        ));
-    }
     let text = std::fs::read_to_string("/proc/self/mountinfo")?;
     let mut out = Vec::new();
     for line in text.lines() {
@@ -46,7 +42,15 @@ pub fn list() -> std::io::Result<Vec<Device>> {
     Ok(out)
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn list() -> std::io::Result<Vec<Device>> {
+    Err(std::io::Error::other(
+        "device listing is only supported on Linux",
+    ))
+}
+
 /// mountinfo escapes space, tab, newline and backslash as `\NNN` (octal).
+#[cfg(any(target_os = "linux", test))]
 fn unescape(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
