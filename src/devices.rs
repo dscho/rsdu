@@ -42,10 +42,58 @@ pub fn list() -> std::io::Result<Vec<Device>> {
     Ok(out)
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Assigned Windows drive letters, with capacity and free space visible to the caller.
+#[cfg(windows)]
+pub fn list() -> std::io::Result<Vec<Device>> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
+    let mask = unsafe { GetLogicalDrives() };
+    if mask == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut out = Vec::new();
+    for letter in b'A'..=b'Z' {
+        if mask & (1 << (letter - b'A')) == 0 {
+            continue;
+        }
+        let name = format!("{}:", char::from(letter));
+        let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+        let (mut free, mut size) = (0u64, 0u64);
+        // The NUL-terminated root and both output buffers stay live for the call.
+        if unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut size, std::ptr::null_mut()) }
+            == 0
+        {
+            let e = std::io::Error::last_os_error();
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("cannot read {name}\\: {e}"),
+            ));
+        }
+        out.push(from_space(name, size, free)?);
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
+fn from_space(name: String, size: u64, free: u64) -> std::io::Result<Device> {
+    if size > i64::MAX as u64 || free > size {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid disk space returned for {name}\\"),
+        ));
+    }
+    Ok(Device {
+        mount: format!("{name}\\"),
+        name,
+        size: size as i64,
+        used: (size - free) as i64,
+        free: free as i64,
+    })
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn list() -> std::io::Result<Vec<Device>> {
     Err(std::io::Error::other(
-        "device listing is only supported on Linux",
+        "device listing is only supported on Linux and Windows",
     ))
 }
 
@@ -83,5 +131,30 @@ mod tests {
         assert_eq!(unescape("/a\\011b\\134c"), "/a\tb\\c");
         assert_eq!(unescape("/plain"), "/plain");
         assert_eq!(unescape("/trail\\04"), "/trail\\04");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn space_accounting_preserves_64_bit_values() {
+        let size = 8u64 << 40;
+        let free = 3u64 << 40;
+        let d = super::from_space("C:".into(), size, free).unwrap();
+        assert_eq!(
+            (d.size, d.used, d.free),
+            (8i64 << 40, 5i64 << 40, 3i64 << 40)
+        );
+        assert_eq!(d.mount, "C:\\");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn invalid_disk_space_is_rejected() {
+        for (size, free) in [(10, 11), (i64::MAX as u64 + 1, 0)] {
+            let e = super::from_space("C:".into(), size, free).err().unwrap();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+            assert!(e.to_string().contains("C:\\"));
+        }
+        let d = super::from_space("C:".into(), i64::MAX as u64, i64::MAX as u64).unwrap();
+        assert_eq!((d.size, d.used, d.free), (i64::MAX, 0, i64::MAX));
     }
 }
